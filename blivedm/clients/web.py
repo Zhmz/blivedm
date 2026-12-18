@@ -2,6 +2,7 @@
 import asyncio
 import datetime
 import hashlib
+import hmac
 import logging
 import urllib
 import weakref
@@ -24,6 +25,8 @@ WBI_INIT_URL = UID_INIT_URL
 BUVID_INIT_URL = 'https://www.bilibili.com/'
 ROOM_INIT_URL = 'https://api.live.bilibili.com/room/v1/Room/get_info'
 DANMAKU_SERVER_CONF_URL = 'https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo'
+BILI_TICKET_URL = 'https://api.bilibili.com/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket'
+BILI_TICKET_HMAC_KEY = 'XgwSnGZ1p'
 DEFAULT_DANMAKU_SERVER_LIST = [
     {'host': 'broadcastlv.chat.bilibili.com', 'port': 2243, 'wss_port': 443, 'ws_port': 2244}
 ]
@@ -45,6 +48,7 @@ class _WbiSigner:
     ]
     """wbi密码表"""
     WBI_KEY_TTL = datetime.timedelta(hours=11, minutes=59, seconds=30)
+    WBI_REFRESH_MIN_INTERVAL = datetime.timedelta(seconds=60)
 
     def __init__(self, session: aiohttp.ClientSession):
         self._session = session
@@ -54,6 +58,9 @@ class _WbiSigner:
         self._refresh_future: Optional[Awaitable] = None
         """用来避免同时刷新"""
         self._last_refresh_time: Optional[datetime.datetime] = None
+        self._need_refresh = False
+        """标记需要刷新（保留旧 key 兜底，刷新失败不丢 key）"""
+        self._last_refresh_attempt: Optional[datetime.datetime] = None
 
     @property
     def wbi_key(self):
@@ -62,16 +69,25 @@ class _WbiSigner:
         """
         return self._wbi_key
 
-    def reset(self):
-        self._wbi_key = ''
-        self._last_refresh_time = None
+    def invalidate(self):
+        """标记 wbi key 待刷新；不清空旧 key，刷新失败时继续用旧的"""
+        self._need_refresh = True
 
     @property
     def need_refresh_wbi_key(self):
-        return self._wbi_key == '' or (
+        if self._wbi_key == '':
+            return True
+        now = datetime.datetime.now()
+        expired = (
             self._last_refresh_time is not None
-            and datetime.datetime.now() - self._last_refresh_time >= self.WBI_KEY_TTL
+            and now - self._last_refresh_time >= self.WBI_KEY_TTL
         )
+        if not (self._need_refresh or expired):
+            return False
+        # 刷新失败后至少间隔 60s 再试，避免风控期每个房间 init 都打一次 nav
+        if self._last_refresh_attempt is None:
+            return True
+        return now - self._last_refresh_attempt >= self.WBI_REFRESH_MIN_INTERVAL
 
     def refresh_wbi_key(self) -> Awaitable:
         if self._refresh_future is None:
@@ -84,12 +100,63 @@ class _WbiSigner:
         return self._refresh_future
 
     async def _do_refresh_wbi_key(self):
-        wbi_key = await self._get_wbi_key()
+        self._last_refresh_attempt = datetime.datetime.now()
+        try:
+            wbi_key = await self._get_wbi_key()
+        except Exception:
+            logger.exception('WbiSigner failed to get wbi key:')
+            wbi_key = ''
+        if wbi_key == '':
+            wbi_key = await self._get_wbi_key_from_ticket()
         if wbi_key == '':
             return
 
         self._wbi_key = wbi_key
         self._last_refresh_time = datetime.datetime.now()
+        self._need_refresh = False
+
+    async def _get_wbi_key_from_ticket(self):
+        """备用取 key 途径：bili_ticket 接口的 nav.img/nav.sub 就是 img_key/sub_key。"""
+        try:
+            ts = int(datetime.datetime.now().timestamp())
+            hexsign = hmac.new(
+                BILI_TICKET_HMAC_KEY.encode('utf-8'),
+                f'ts{ts}'.encode('utf-8'),
+                hashlib.sha256,
+            ).hexdigest()
+            cookies = self._session.cookie_jar.filter_cookies(yarl.URL('https://api.bilibili.com'))
+            csrf_cookie = cookies.get('bili_jct', None)
+            csrf = csrf_cookie.value if csrf_cookie else ''
+            async with self._session.post(
+                BILI_TICKET_URL,
+                params={
+                    'key_id': 'ec02',
+                    'hexsign': hexsign,
+                    'context[ts]': ts,
+                    'csrf': csrf,
+                },
+                headers={'User-Agent': utils.USER_AGENT},
+            ) as res:
+                if res.status != 200:
+                    logger.warning('WbiSigner failed to get wbi key from ticket: status=%d %s', res.status, res.reason)
+                    return ''
+                data = await res.json()
+            if data.get('code') != 0:
+                logger.warning('WbiSigner failed to get wbi key from ticket: data=%s', data)
+                return ''
+            nav = data['data']['nav']
+            img_key = nav['img'].rpartition('/')[2].partition('.')[0]
+            sub_key = nav['sub'].rpartition('/')[2].partition('.')[0]
+        except Exception:
+            logger.exception('WbiSigner failed to get wbi key from ticket:')
+            return ''
+
+        shuffled_key = img_key + sub_key
+        wbi_key = []
+        for index in self.WBI_KEY_INDEX_TABLE:
+            if index < len(shuffled_key):
+                wbi_key.append(shuffled_key[index])
+        return ''.join(wbi_key)
 
     async def _get_wbi_key(self):
         try:
@@ -349,8 +416,8 @@ class BLiveClient(ws_base.WebSocketClientBase):
                 data = await res.json()
                 if data['code'] != 0:
                     if data['code'] == -352:
-                        # wbi签名错误
-                        self._wbi_signer.reset()
+                        # -352 可能是 key 失效，也可能是风控；标记待刷新（保留旧 key 兜底）
+                        self._wbi_signer.invalidate()
                     logger.warning('room=%d _init_host_server() failed, message=%s', self._room_id, data['message'])
                     return False
                 if not self._parse_danmaku_server_conf(data['data']):
