@@ -436,15 +436,6 @@ class BLiveClient(ws_base.WebSocketClientBase):
                         # -352 可能是 key 失效，也可能是风控；标记待刷新（保留旧 key 兜底）
                         self._wbi_signer.invalidate()
                         self._last_init_352 = True
-                        # 通知 handler（若有 on_danmu_352 回调）：累计该 session 桶的
-                        # 连续 -352，达到阈值时由上层换 cookie 并重建
-                        handler = getattr(self, '_handler', None)
-                        cb = getattr(handler, 'on_danmu_352', None) if handler is not None else None
-                        if cb is not None:
-                            try:
-                                cb(self)
-                            except Exception:
-                                logger.exception('room=%d on_danmu_352 callback failed', self._room_id)
                     logger.warning('room=%d _init_host_server() failed, message=%s', self._room_id, data['message'])
                     return False
                 if not self._parse_danmaku_server_conf(data['data']):
