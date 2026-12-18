@@ -238,6 +238,9 @@ class BLiveClient(ws_base.WebSocketClientBase):
         super().__init__(session, heartbeat_interval)
         self._wbi_signer = _get_wbi_signer(self._session)
 
+        # 上一次 init_host_server 是否因 -352 失败（用于降级判断）
+        self._last_init_352 = False
+
         self._tmp_room_id = room_id
         """用来init_room的临时房间ID，可以用短ID"""
         self._uid = uid
@@ -297,8 +300,22 @@ class BLiveClient(ws_base.WebSocketClientBase):
             self._room_id = self._tmp_room_id
             self._room_owner_uid = 0
 
+        # 记录旧 token/host：getDanmuInfo 拿到的是临时 token，WS 鉴权必需。
+        # -352 拿不到新 token 时若有旧 token，降级继续用旧的，让 WS 用重连
+        # 循环（已接入的指数退避）慢慢试探，而不是抛 InitError 杀掉协程。
+        old_host_server_list = self._host_server_list
+        old_host_server_token = self._host_server_token
+        self._last_init_352 = False
         if not await self._init_host_server():
             res = False
+            if self._last_init_352 and old_host_server_list and old_host_server_token:
+                self._host_server_list = old_host_server_list
+                self._host_server_token = old_host_server_token
+                logger.warning(
+                    'room=%d init_room degraded: keeping old danmu token after -352',
+                    self._room_id,
+                )
+                return True
             # 失败了则降级
             self._host_server_list = DEFAULT_DANMAKU_SERVER_LIST
             self._host_server_token = None
@@ -418,6 +435,16 @@ class BLiveClient(ws_base.WebSocketClientBase):
                     if data['code'] == -352:
                         # -352 可能是 key 失效，也可能是风控；标记待刷新（保留旧 key 兜底）
                         self._wbi_signer.invalidate()
+                        self._last_init_352 = True
+                        # 通知 handler（若有 on_danmu_352 回调）：累计该 session 桶的
+                        # 连续 -352，达到阈值时由上层换 cookie 并重建
+                        handler = getattr(self, '_handler', None)
+                        cb = getattr(handler, 'on_danmu_352', None) if handler is not None else None
+                        if cb is not None:
+                            try:
+                                cb(self)
+                            except Exception:
+                                logger.exception('room=%d on_danmu_352 callback failed', self._room_id)
                     logger.warning('room=%d _init_host_server() failed, message=%s', self._room_id, data['message'])
                     return False
                 if not self._parse_danmaku_server_conf(data['data']):
